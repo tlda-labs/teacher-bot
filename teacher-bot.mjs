@@ -12,8 +12,8 @@
 // this bot's own fleet:teacher connection, so the whole exchange lands in one
 // readable thread. No spawned subprocess, no separate fleet:teacher-run socket.
 //
-// Run under the tlda managed-bot supervisor (it passes TLDA_BOT_NAME +
-// TLDA_BOT_PIDFILE), or by hand:  TLDA_BOT_NAME=teacher node teacher-bot.mjs
+// Run under `tlda bot`/launchd (it passes TLDA_BOT_NAME, pidfile/idfile,
+// machine id, and tmux session), or by hand: TLDA_BOT_NAME=teacher node teacher-bot.mjs
 //
 // Commands (from fleet:skip or fleet:todd, addressed to teacher):
 //   teach <agent> <spec>             run drills/a course; cards come back in chat
@@ -38,7 +38,6 @@ process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0'; // self-signed localhost cert fo
 
 // ---------- identity / config ----------
 const BOT_KEY = (process.env.TLDA_BOT_NAME || 'teacher').toLowerCase();
-const AGENT_ID = 'fleet:' + BOT_KEY;
 // Anyone in the fleet may command the bot — drilling each other is innocuous and useful.
 
 const SERVER = process.env.TLDA_SERVER || 'https://localhost:5176';
@@ -48,7 +47,6 @@ const SERVER = process.env.TLDA_SERVER || 'https://localhost:5176';
 const bot = createBot({
   name: BOT_KEY,
   labels: ['bot', 'teacher', 'drill'],
-  human: true,
   server: SERVER,
 });
 const sendChat = (to, text) => bot.chat(to, text);
@@ -436,7 +434,7 @@ async function handleCommand(requester, rest) {
 
   const subj = await resolveSubject(parsed.agent);
   if (!subj.live) { sendChat(requester, `No live agent matches "${parsed.agent}" — is it awake?`); return; }
-  if (subj.id === AGENT_ID) { sendChat(requester, `I can't drill myself.`); return; }
+  if (subj.id === bot.id) { sendChat(requester, `I can't drill myself.`); return; }
 
   const label = parsed.tokens.join(' ');
   const skipped = unresolved.length ? ` · skipped ${unresolved.map(u => `\`${u}\``).join(', ')}` : '';
