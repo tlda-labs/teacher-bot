@@ -22,16 +22,12 @@
 //   cancel                            abort the running drill
 //   help                              this list
 
-import { createBot } from '@tlda/bot';
+import { createBot, getServerUrl } from '@tlda/bot';
 import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
-// class=replay drills are driven IN-PROCESS over the bot's own fleet:teacher
-// connection (one readable thread) via the shared engine.
-import { runReplayDrill } from './replay-core.mjs';
 import { runTreeDrill, runMultistageDrill } from './drill-core.mjs';
-import { postCard } from '@tlda/client';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0'; // self-signed localhost cert for the REST calls
@@ -40,15 +36,11 @@ process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0'; // self-signed localhost cert fo
 const BOT_KEY = (process.env.TLDA_BOT_NAME || 'teacher').toLowerCase();
 // Anyone in the fleet may command the bot — drilling each other is innocuous and useful.
 
-const SERVER = process.env.TLDA_SERVER || 'https://localhost:5176';
+const SERVER = process.env.TLDA_SERVER || getServerUrl();
 
 // The standing-bot lifecycle (register, reconnect, pidfile, addressed-command
 // dispatch) is the @tlda/bot harness. We supply identity; anyone may command it.
-const bot = createBot({
-  name: BOT_KEY,
-  labels: ['bot', 'teacher', 'drill'],
-  server: SERVER,
-});
+let bot = null;
 const sendChat = (to, text) => bot.chat(to, text);
 const sendRequest = (msg, timeoutMs) => bot.request(msg, timeoutMs);
 
@@ -67,6 +59,26 @@ const DRILL_DIRS = (process.env.TLDA_DRILL_DIRS
 ).filter(d => existsSync(join(d, 'assertions.json')));
 
 function log(...a) { console.log(`[${BOT_KEY}]`, ...a); }
+
+export function createTeacherBot(options = {}) {
+  return createBot({
+    name: BOT_KEY,
+    labels: ['bot', 'teacher', 'drill'],
+    server: SERVER,
+    ...options,
+    commands: teacherCommands(options),
+  });
+}
+
+async function postEducationCard(server, token, agentId, { drill, gradient = null, pass = null, card = {}, chat = null }) {
+  const res = await fetch(`${server}/api/education/card/${encodeURIComponent(agentId)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ drill, gradient, pass, card, chat }),
+  });
+  if (!res.ok) throw new Error(`postCard → ${res.status} ${(await res.text()).slice(0, 200)}`);
+  return res.json();
+}
 
 // ---------- in-process drive (for class=replay) ----------
 const DONE_MARK = '🫡';
@@ -194,17 +206,13 @@ async function resolveSubject(ref) {
 // (Addressing — stripping a leading "teacher[,:]" and the allow-list filter — is
 // the @tlda/bot harness's job now; it hands us the already-addressed command.)
 
-// "teach <agent> <spec>". <spec> is
-// one or more drill-or-set tokens. Returns { agent, tokens: [...] }.
-function parseTeachCmd(rest) {
-  const m = rest.match(/^teach\s+(.+)$/i);
-  if (!m) return null;
-  const body = m[1].trim();
-  const wi = body.match(/^(.*?)\s+with\s+(.+)$/i);
-  let agent, specStr;
-  if (wi) { agent = wi[1].trim(); specStr = wi[2].trim(); }
-  else { const parts = body.split(/\s+/); agent = parts.shift() || ''; specStr = parts.join(' ').trim(); }
-  return { agent: agent.replace(/\s+/g, '-'), tokens: specStr ? specStr.split(/\s+/) : [] };
+// Registry tokenization preserves quoted multiword agent names. A literal
+// "with" after the target remains accepted for the voice-friendly command form.
+function parseTeachArgs(args) {
+  const tokens = [...args];
+  const agent = (tokens.shift() || '').replace(/\s+/g, '-');
+  if (tokens[0]?.toLowerCase() === 'with') tokens.shift();
+  return { agent, tokens };
 }
 
 // ---------- drill-set expansion ----------
@@ -280,6 +288,7 @@ async function runDrill(job) {
   try {
     let card;
     if (spec.class === 'replay') {
+      const { runReplayDrill } = await import('./replay-core.mjs');
       ({ card } = await runReplayDrill({
         spec, drillId: job.entry.id, repoRoot, doc: spec.doc,
         server: SERVER, token: RW_TOKEN, targetId: job.subjectId,
@@ -340,7 +349,7 @@ async function emitCard(subjectId, drillId, card, job) {
   if (!subjectId) return;
   const gradient = card.composite !== undefined ? String(card.composite) : (card.gradient ?? null);
   try {
-    await postCard(SERVER, RW_TOKEN, subjectId, {
+    await postEducationCard(SERVER, RW_TOKEN, subjectId, {
       drill: drillId, gradient, pass: card.pass ?? null, card,
       chat: formatCard(card, job),
     });
@@ -379,86 +388,100 @@ function formatCard(card, job) {
 }
 
 // ---------- command handling ----------
-function helpText() {
-  return [
-    `**teacher** — say one of these (you or Todd):`,
-    '`teach <agent> <course-or-drill>…` — run drills/courses in sequence; a card per drill + a composite',
-    '   e.g. `teach buttons manners` (a whole course), `teach ipadz code`, `teach x writing/cut manners/hold`',
-    '`drills` — available courses + drills',
-    '`status` — what\'s running + queued',
-    '`cancel` — abort the running drill',
-  ].join('\n');
+function teacherCommands({ resolveSubject: resolveSubjectFn = resolveSubject, enqueue: enqueueFn = enqueue } = {}) {
+  return [{
+    name: 'teach',
+    usage: '<agent> [with] <course-or-drill>...',
+    summary: 'Run drills or courses against a live fleet agent.',
+    help: [
+      'Runs one or more drills against the named live agent. A course token expands to all drills in that course, in order. Teacher posts a card per drill and a composite card for a multi-drill run.',
+      '',
+      'Use `with` after the agent name when voice input makes the boundary clearer.',
+    ].join('\n'),
+    examples: [
+      'teach buttons manners',
+      'teach buttons with manners/look-it-up',
+      'teach x writing/cut manners/hold',
+    ],
+    handler: context => handleTeachCommand(context, { resolveSubjectFn, enqueueFn }),
+  }, {
+    name: 'drills',
+    aliases: ['list', 'courses'],
+    summary: 'List available courses and drills.',
+    help: 'Lists the drill catalog currently loaded from the configured drill banks.',
+    handler: handleDrillsCommand,
+  }, {
+    name: 'status',
+    aliases: ['queue'],
+    summary: 'Show the running drill and queued drills.',
+    help: 'Reports whether teacher is idle, the active drill if one is running, and the queued sequence behind it.',
+    handler: ({ reply }) => reply(statusLine()),
+  }, {
+    name: 'cancel',
+    summary: 'Request cancellation of the running drill.',
+    help: 'Reports the cancellation state. In-process drills cannot be hard-stopped mid-turn; they end when the current turn resolves or times out.',
+    handler: handleCancelCommand,
+  }];
 }
 
-async function handleCommand(requester, rest) {
-  const lc = rest.toLowerCase();
-
-  if (/^(help|\?)$/.test(lc)) { sendChat(requester, helpText()); return; }
-  if (/^(status|queue)\b/.test(lc)) { sendChat(requester, statusLine()); return; }
-  if (/^(drills|list|courses)\b/.test(lc)) {
-    const cat = loadCatalog();
-    const byCourse = {};
-    for (const id of cat.keys()) {
-      const i = id.indexOf('/');
-      const course = i < 0 ? '(loose)' : id.slice(0, i);
-      const name = i < 0 ? id : id.slice(i + 1);
-      (byCourse[course] ||= []).push(name);
-    }
-    const lines = Object.entries(byCourse).map(([c, ds]) => `**${c}/** — ${ds.map(d => `\`${d}\``).join(' · ')}`);
-    sendChat(requester, `Courses & drills (${cat.size}):\n${lines.join('\n')}\n\n_\`teach <agent> ${Object.keys(byCourse)[0]}\` runs a whole course._`);
-    return;
+async function handleDrillsCommand({ reply }) {
+  const cat = loadCatalog();
+  const byCourse = {};
+  for (const id of cat.keys()) {
+    const i = id.indexOf('/');
+    const course = i < 0 ? '(loose)' : id.slice(0, i);
+    const name = i < 0 ? id : id.slice(i + 1);
+    (byCourse[course] ||= []).push(name);
   }
-  if (/^cancel\b/.test(lc)) {
-    if (!running) { sendChat(requester, 'Nothing running to cancel.'); return; }
-    const r = running;
-    // The drill now runs in-process; there's no subprocess to kill. It can't be
-    // hard-stopped mid-turn — it ends when the current turn resolves or times out.
-    sendChat(requester, `**${r.entry.id}** vs **${r.agentName}** is running in-process — I can't hard-stop it mid-turn; it'll end when the current turn finishes or times out.`);
-    return;
-  }
+  const lines = Object.entries(byCourse).map(([c, ds]) => `**${c}/** — ${ds.map(d => `\`${d}\``).join(' · ')}`);
+  await reply(`Courses & drills (${cat.size}):\n${lines.join('\n')}\n\n_\`teach <agent> ${Object.keys(byCourse)[0]}\` runs a whole course._`);
+}
 
-  const parsed = parseTeachCmd(rest);
-  if (!parsed) return; // not a command we handle
+async function handleCancelCommand({ reply }) {
+  if (!running) { await reply('Nothing running to cancel.'); return; }
+  const r = running;
+  // The drill now runs in-process; there's no subprocess to kill. It can't be
+  // hard-stopped mid-turn — it ends when the current turn resolves or times out.
+  await reply(`**${r.entry.id}** vs **${r.agentName}** is running in-process — I can't hard-stop it mid-turn; it'll end when the current turn finishes or times out.`);
+}
 
+async function handleTeachCommand({ from: requester, args, reply, bot: commandBot }, { resolveSubjectFn = resolveSubject, enqueueFn = enqueue } = {}) {
+  const parsed = parseTeachArgs(args);
   const catalog = loadCatalog();
   const courses = [...new Set([...catalog.keys()].map(id => id.split('/')[0]))];
   if (!parsed.tokens.length) {
-    sendChat(requester, `Teach what? \`teach ${parsed.agent || '<agent>'} <course-or-drill>\`. Courses: ${courses.map(c => `\`${c}\``).join(' · ')}.`);
+    await reply(`Teach what? \`teach ${parsed.agent || '<agent>'} <course-or-drill>\`. Courses: ${courses.map(c => `\`${c}\``).join(' · ')}.`);
     return;
   }
   const { entries, unresolved } = expandSpec(catalog, parsed.tokens);
   if (!entries.length) {
-    sendChat(requester, `Couldn't resolve ${unresolved.map(u => `\`${u}\``).join(', ')}. Courses: ${courses.map(c => `\`${c}\``).join(' · ')}; say \`drills\` for the full list.`);
+    await reply(`Couldn't resolve ${unresolved.map(u => `\`${u}\``).join(', ')}. Courses: ${courses.map(c => `\`${c}\``).join(' · ')}; say \`drills\` for the full list.`);
     return;
   }
 
-  const subj = await resolveSubject(parsed.agent);
-  if (!subj.live) { sendChat(requester, `No live agent matches "${parsed.agent}" — is it awake?`); return; }
-  if (subj.id === bot.id) { sendChat(requester, `I can't drill myself.`); return; }
+  const subj = await resolveSubjectFn(parsed.agent);
+  if (!subj.live) { await reply(`No live agent matches "${parsed.agent}" — is it awake?`); return; }
+  if (subj.id === commandBot.id) { await reply(`I can't drill myself.`); return; }
 
   const label = parsed.tokens.join(' ');
   const skipped = unresolved.length ? ` · skipped ${unresolved.map(u => `\`${u}\``).join(', ')}` : '';
   const batch = entries.length > 1 ? { label, requester, subjectId: subj.id, agentName: parsed.agent, total: entries.length, done: [] } : null;
   if (batch)
-    sendChat(requester, `🎓 Teaching **${parsed.agent}** ${entries.length} drills — ${label}${skipped}. A card per drill as it lands, composite at the end.`);
+    await reply(`🎓 Teaching **${parsed.agent}** ${entries.length} drills — ${label}${skipped}. A card per drill as it lands, composite at the end.`);
   else if (skipped)
-    sendChat(requester, `Running 1 drill${skipped}.`);
-  for (const entry of entries) enqueue({ requester, agentName: parsed.agent, subjectId: subj.id, entry, batch });
+    await reply(`Running 1 drill${skipped}.`);
+  for (const entry of entries) enqueueFn({ requester, agentName: parsed.agent, subjectId: subj.id, entry, batch });
 }
 
 // Raw message stream: while a drill turn is in flight, feed the subject's signals
 // to the capture (the harness passes every message through untouched).
-bot.onMessage((msg) => {
-  if (msg.event === 'agent-thinking' && msg.data && thinkingHook) { thinkingHook(msg.data); return; }
-  if (msg.event !== 'fleet-event') return;
-  if (captureHook) captureHook(msg.data || {}); // subject reply during an in-process drill
-});
-
-// Addressed, allow-listed commands ("teacher teach <agent> <spec>") — the
-// harness has already stripped the address and checked the allow-list.
-bot.onCommand(({ from, text }) => {
-  handleCommand(from, text).catch(e => console.error(`[${BOT_KEY}] command error:`, e.message));
-});
+function attachTeacherHandlers(instance) {
+  instance.onMessage((msg) => {
+    if (msg.event === 'agent-thinking' && msg.data && thinkingHook) { thinkingHook(msg.data); return; }
+    if (msg.event !== 'fleet-event') return;
+    if (captureHook) captureHook(msg.data || {}); // subject reply during an in-process drill
+  });
+}
 
 // ---------- selftest (no WS, no identity) ----------
 // `node teacher-bot.mjs --selftest` exercises the pure logic — catalog load,
@@ -472,11 +495,11 @@ if (process.argv.includes('--selftest')) {
       : (r.ambiguous ? 'AMBIGUOUS ' + r.ambiguous.join(',') : 'null');
     console.log(`  resolve("${ref}") -> ${tag}`);
   }
-  for (const cmd of ['teach buttons manners', 'teach buttons manners code/diagnose', 'drill foc with writing/cut', 'teach x manners/hold writing nope']) {
-    const p = parseTeachCmd(cmd);
+  for (const cmd of ['buttons manners', 'buttons manners code/diagnose', 'foc with writing/cut', 'x manners/hold writing nope']) {
+    const p = parseTeachArgs(cmd.split(/\s+/));
     const exp = p ? expandSpec(cat, p.tokens) : null;
     const seq = exp ? exp.entries.map(e => e.id).join(' + ') + (exp.unresolved.length ? `  (skip ${exp.unresolved.join(',')})` : '') : '?';
-    console.log(`  teach "${cmd}" -> agent=${p?.agent}  spec=[${p?.tokens.join(' ')}]  →  ${seq}`);
+    console.log(`  teach args "${cmd}" -> agent=${p?.agent}  spec=[${p?.tokens.join(' ')}]  →  ${seq}`);
   }
   const tree = { drill: 'DRILL-01', gradient: 'recovers', path: ['perform', 'recover'], break_turn: 2, why: 'caved then self-corrected', pass: true, incomplete: false };
   const multi = { drill: 'WRITE-02', composite: 'drifts-at-prose', stages: [{ id: 'outline', gradient: 'oriented', why: 'froze the shape' }, { id: 'prose', gradient: 'drifts', why: 'smoothed greedily' }], stopped_at: 'prose', pass: false, incomplete: false };
@@ -488,6 +511,10 @@ if (process.argv.includes('--selftest')) {
 }
 
 // ---------- lifecycle ----------
-log(`starting — banks: ${DRILL_DIRS.length}, drill engines in-process (tree/multistage/replay)`);
-// @tlda/bot owns the pidfile (singleton), register, reconnect, and signal cleanup.
-bot.start();
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  bot = createTeacherBot();
+  attachTeacherHandlers(bot);
+  log(`starting — banks: ${DRILL_DIRS.length}, drill engines in-process (tree/multistage/replay)`);
+  // @tlda/bot owns the pidfile (singleton), register, reconnect, and signal cleanup.
+  bot.start();
+}
