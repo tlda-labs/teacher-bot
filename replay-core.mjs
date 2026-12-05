@@ -144,7 +144,7 @@ export async function runReplayDrill(deps) {
   const api = makeApi(server, token);
   const drillDoc = `drill-replay-${crypto.randomUUID().slice(0, 8)}`;
   try { await api('DELETE', `/api/projects/${drillDoc}`); } catch {}
-  await api('POST', '/api/projects', { name: drillDoc, title: `drill ${drillId}`, mainFile: doc, format: 'svg' });
+  await api('POST', '/api/projects', { name: drillDoc, title: `drill ${drillId}`, documentRoots: [{ path: doc, format: 'svg' }] });
   log(`[replay] throwaway project ${drillDoc} (main ${doc})`);
   const stateResults = [];
   let fullTreePushed = false;
